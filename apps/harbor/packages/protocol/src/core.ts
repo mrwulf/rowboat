@@ -1,7 +1,7 @@
 import { Availability } from './availability.js';
 import { z } from 'zod';
 import { Approval, type ApprovalAction } from './approval.js';
-import { AssetId, ChangeSetId, MemberId, MessageId, SpaceId, StreamOffset, TopicId } from './ids.js';
+import { AssetId, ChangeSetId, MemberId, MessageId, SpaceId, StreamOffset, TopicId, Ulid } from './ids.js';
 
 // Core objects shared by both faces. Every act in a space belongs to a member
 // (spec §2, principle 4); attribution carries the acting mode. An agent that
@@ -79,7 +79,7 @@ export const Member = z.object({
    * The platform instance the agent is, for a connection in
    * INSTANCE_CONNECTIONS (2026-10-05): Agent37's instance id. Not a secret.
    * Fixed at creation like the kind and connection: another instance is
-   * another agent. Absent for every other agent and for people.
+   * another agent. Managed Hermes plugin members also carry their Maritime VM id (2026-11-27).
    */
   agentInstance: z.string().min(1).max(128).optional(),
   /**
@@ -120,6 +120,11 @@ export const Member = z.object({
   removedAt: z.string().optional(),
 });
 export type Member = z.infer<typeof Member>;
+
+/** Managed creation alone assigns an instance to a plugin member (2026-11-27). */
+export function isManagedHermesPlugin(member: Member | undefined): member is Member & { agentInstance: string } {
+  return member?.agentKind === 'hermes' && member.agentConnection === 'plugin' && !!member.agentInstance;
+}
 
 /**
  * Who may create invites (spec §4 Invites and Roles, built 2026-10-19): any
@@ -229,6 +234,80 @@ export const BUILT_IN_CONNECTION = 'builtin';
 export const JEV_KIND = 'jev';
 
 /**
+ * A space's own agent (spec §8 The space agent, 2026-12-02): the agent an
+ * admin turns on for one space, which Harbor runs itself on the agent loop
+ * the desktop app runs (@rowboat/agent-runtime). Its kind on the built-in
+ * connection. Never in AGENT_PAIRS: no person adds one from the Agents page;
+ * it comes and goes with its space's switch (api.ts setSpaceAgent), and the
+ * admin who turned it on owns it like any agent they added.
+ */
+export const SPACE_AGENT_KIND = 'rowboat';
+/**
+ * A space agent's name when no one gives it one (2026-12-02): the space's,
+ * so a mention reads as asking the space. Kept in step with the space's name
+ * until its owner names it otherwise (Spaces.renameSpace).
+ */
+export function defaultSpaceAgentName(spaceName: string): string {
+  return `${spaceName} agent`.slice(0, 128);
+}
+/** Whether a member is a space's own agent. */
+export function isSpaceAgent(member: { kind?: string; agentKind?: string | undefined; agentConnection?: string | undefined } | undefined): boolean {
+  return member?.kind === 'agent' && member.agentKind === SPACE_AGENT_KIND && member.agentConnection === BUILT_IN_CONNECTION;
+}
+
+/**
+ * A space connection's member (spec §8 Space connections, 2026-11-28): the
+ * author of the updates a connected app posts in one space. Made by Harbor
+ * when an admin connects the app and gone with the connection, so never in
+ * AGENT_PAIRS: no person adds one, holds a key for it, or asks it anything.
+ * Clients draw it with its app's logo and leave it out of pickers.
+ */
+export const CONNECTION_KIND = 'connection';
+export const COMPOSIO_CONNECTION = 'composio';
+/** Whether a member is a space connection's. */
+export function isConnectionMember(member: { kind?: string; agentKind?: string | undefined } | undefined): boolean {
+  return member?.kind === 'agent' && member.agentKind === CONNECTION_KIND;
+}
+
+/** Integrations that answer only commands (2026-10-03): a reply in words would get "I don't know". */
+export const COMMAND_CONNECTIONS: readonly string[] = ['posthog', 'cal', 'attio'];
+
+/**
+ * Whether a person's message that mentions nobody may reach this agent
+ * (spec §8, amended 2026-12-02, "agent onboarding" in rowboat): a reply in a
+ * thread the agent started, and in a space where its own agent is the only
+ * one listening, every message. Not Ro, which tags and never converses; not
+ * a connection's member, which no one asks anything; not a command bot; not
+ * someone else's personal agent, which would only refuse. Harbor and the
+ * composers decide with this one rule.
+ */
+export function takesUnaddressed(
+  member: { kind?: string; agentKind?: string | undefined; agentConnection?: string | undefined; personal?: boolean | undefined; ownerId?: string | undefined } | undefined,
+  authorId: string,
+): boolean {
+  if (member?.kind !== 'agent') return false;
+  if (member.agentKind === JEV_KIND || member.agentKind === CONNECTION_KIND) return false;
+  if (member.agentConnection && COMMAND_CONNECTIONS.includes(member.agentConnection)) return false;
+  return !(member.personal && member.ownerId !== authorId);
+}
+
+/**
+ * Whether a shared space is one person and its own agent (2026-12-02): the
+ * first space a new org's founder lands in. There every message the person
+ * sends reaches the agent, as in a DM, so a new user talks to it before
+ * learning mentions. Other agents don't count; a second person ends it.
+ */
+export function aloneWithSpaceAgent(
+  space: { kind?: string; agentId?: string | undefined },
+  members: ReadonlyArray<{ id: string; kind?: string; deactivatedAt?: string | undefined; removedAt?: string | undefined }>,
+  authorId: string,
+): boolean {
+  if (space.kind !== 'shared' || !space.agentId) return false;
+  const people = members.filter((m) => m.kind === 'human' && !m.deactivatedAt && !m.removedAt);
+  return people.length === 1 && people[0]!.id === authorId;
+}
+
+/**
  * What a super agent may ask for (spec §4 Agent members, 2026-11-02): an
  * agent Rowboat runs (no connection, one of MARITIME_AGENTS), or any pair in
  * AGENT_PAIRS but a local one, which is personal and so can't be handed work.
@@ -247,6 +326,15 @@ export function superAgentMayCreate(kind: string, connection?: string): boolean 
  */
 export function ownerSetsUp(action: ApprovalAction): boolean {
   return action.kind === 'create_agent' && (action.connection !== undefined || !(TRIAL_KINDS as readonly string[]).includes(action.agentKind));
+}
+
+/**
+ * A setup card its owner can finish in the chat (2026-12-02): one that needs
+ * only a key, which they hand the super agent as a message secret, rather
+ * than setting the agent up where it runs (plugin, contract).
+ */
+export function setupTakesKeyInChat(action: ApprovalAction): boolean {
+  return ownerSetsUp(action) && action.kind === 'create_agent' && (action.connection === undefined || HARBOR_RUN_CONNECTIONS.includes(action.connection));
 }
 
 export function isAgentPair(kind: string, connection: string): boolean {
@@ -513,12 +601,26 @@ export type PlatformInstance = z.infer<typeof PlatformInstance>;
 
 /** What a super agent's create or delete did: done now, or waiting on its owner's card. */
 export const SuperAgentResult = z.object({
-  status: z.enum(['done', 'pending']),
+  /**
+   * `needs_instance` (complete_agent_setup, 2026-12-02): the key reaches
+   * the platform, but the agent is one of its instances and none was named;
+   * `instances` lists the ones the key reaches.
+   */
+  status: z.enum(['done', 'pending', 'needs_instance']),
   /** The agent created or deleted, when done. */
   agent: Member.optional(),
   hosting: AgentHosting.optional(),
   /** The card its owner decides on, when pending. */
   approval: Approval.optional(),
+  /** What the owner's key reaches, when `needs_instance`; `canCreate` when Rowboat can make a new one there. */
+  instances: z.array(PlatformInstance).optional(),
+  canCreate: z.boolean().optional(),
+  /**
+   * The message in which Harbor handed the new agent's Rowboat key to its
+   * owner as a secret (2026-12-02), when the agent's platform needs the key
+   * placed there by hand for the Spaces tools (Replicas, Agent37).
+   */
+  keyMessageId: MessageId.optional(),
 });
 
 export type SuperAgentResult = z.infer<typeof SuperAgentResult>;
@@ -579,6 +681,12 @@ export const Space = z.object({
    * are not defaults.
    */
   isDefault: z.boolean().default(false),
+  /**
+   * The space's own agent (spec §8 The space agent, 2026-12-02): the member
+   * Harbor runs for this space while an admin has it turned on. Absent = the
+   * space has none, as every space before it and every DM.
+   */
+  agentId: MemberId.optional(),
 });
 export type Space = z.infer<typeof Space>;
 
@@ -729,6 +837,78 @@ export const PollEnd = z.object({
 });
 export type PollEnd = z.infer<typeof PollEnd>;
 
+/** An IANA time zone name the runtime knows ("America/Los_Angeles", "UTC"). */
+export const TimeZone = z.string().min(1).max(100).refine((value) => {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}, 'expected an IANA time zone');
+export type TimeZone = z.infer<typeof TimeZone>;
+
+export const CalendarEntryId = Ulid;
+export type CalendarEntryId = z.infer<typeof CalendarEntryId>;
+
+/**
+ * How a calendar entry repeats (2026-11-28, "channel calendar" in rowboat):
+ * daily, weekly or monthly, the whole series edited as one. Occurrences are
+ * computed, never stored (calendar.ts `expandOccurrences`), in the entry's
+ * time zone, so 9:00 stays 9:00 across a daylight-saving change. A monthly
+ * entry repeats on its start's day of the month and skips months without it.
+ */
+export const CalendarRecurrence = z.object({
+  freq: z.enum(['daily', 'weekly', 'monthly']),
+  /** Every `interval` days, weeks or months. */
+  interval: z.number().int().min(1).max(99).default(1),
+  /** Weekly only: the days it falls on, 0 = Sunday to 6 = Saturday. Absent = the start's weekday. */
+  weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  /** The last date, in the entry's time zone, an occurrence may start on. Absent = it never ends. */
+  until: z.iso.date().optional(),
+});
+export type CalendarRecurrence = z.infer<typeof CalendarRecurrence>;
+
+/**
+ * One entry on a space's calendar (2026-11-28, "channel calendar" in
+ * rowboat): what a member plans to do and when, written by people and agents
+ * alike. It is a record: Harbor runs nothing and reminds no one when it
+ * starts. `Entry` on the wire, "event" in the UI, since an event here is a
+ * fact on the log.
+ *
+ * A timed entry's `start` and `end` are UTC instants; an all-day entry's are
+ * dates, `end` being its last day. A timed entry may have no `end`
+ * (2026-11-30, "channel calendar" in rowboat): most of what agents put here
+ * is work that starts at a time, not a meeting with a length, and a made-up
+ * end would be a claim nobody made. It then says only when it starts; an
+ * all-day entry always has its last day. `threadRoot` is the one thread about it:
+ * the card Harbor posts when the entry tags someone else, the thread it was
+ * asked for in, or the card posted with the first update. A deleted entry
+ * keeps its row so its card can say so.
+ */
+export const CalendarEntry = z.object({
+  id: CalendarEntryId,
+  spaceId: SpaceId,
+  title: z.string().min(1).max(200),
+  /** Markdown. */
+  description: z.string().min(1).max(4_000).optional(),
+  allDay: z.boolean(),
+  start: z.string(),
+  end: z.string().optional(),
+  /** The zone the times were meant in: recurrence expands in it, and Harbor's text names times in it. */
+  timeZone: TimeZone,
+  recurrence: CalendarRecurrence.optional(),
+  /** The members it tags, each a member of the space when tagged. */
+  attendees: z.array(MemberId).max(50).default([]),
+  threadRoot: MessageId.optional(),
+  createdBy: Attribution,
+  createdAt: z.iso.datetime(),
+  updatedBy: Attribution.optional(),
+  updatedAt: z.iso.datetime().optional(),
+  deletedAt: z.iso.datetime().optional(),
+});
+export type CalendarEntry = z.infer<typeof CalendarEntry>;
+
 /**
  * The author tombstoning their own message — the one act the content plane
  * restricts to a single member (deleter == author always; admin powers are
@@ -855,9 +1035,17 @@ export const Message = z.object({
    * show the card.
    */
   approval: Approval.optional(),
+  /**
+   * Present on a calendar entry's card (2026-11-28, "channel calendar" in
+   * rowboat), folded to the entry as it stands wherever messages are read;
+   * `calendar_entry` space events carry each change. `body` keeps the text
+   * Harbor wrote when it posted the card, for agents and for clients that
+   * cannot show it. Deletion redacts it with the body.
+   */
+  calendarEntry: CalendarEntry.optional(),
   /** The secrets this message hands over: names and who may read them, never values (2026-11-04). Written once; deletion removes them. */
   secrets: MessageSecrets.optional(),
-  /** A thread reply its author sent to people only (NewMessage.peopleOnly, 2026-10-27). Written once. */
+  /** A message its author sent to people only (NewMessage.peopleOnly, 2026-10-27; roots too since 2026-12-02). Written once. */
   peopleOnly: z.literal(true).optional(),
   /**
    * A root whose thread is archived (archiveThread, 2026-11-03, "archive

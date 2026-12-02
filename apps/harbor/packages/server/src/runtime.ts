@@ -4,8 +4,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { bindAuth, type AuthDriver, type OrgAuth } from './auth.js';
 import { billingFromEnv, type BillingAccounts } from './billing.js';
+import { connectionsBackendFromEnv, type ConnectionsBackend } from './connections/backend.js';
+import { gatewayWriter, type UpdateWriter } from './connections/writer.js';
+import type { ConnectionsOptions } from './core/connections.js';
+import { seal, unseal } from './sealing.js';
 import type { BlobStore } from './blobs.js';
-import { HostedConnectors } from './connectors/host.js';
+import { HostedConnectors, orgUrl } from './connectors/host.js';
+import { spaceAgentModelsFromEnv, type SpaceAgentModels } from './connectors/space-agent/models.js';
 import { maritimeProvisioner } from './connectors/maritime/provisioning.js';
 import type { HostingProvider } from './core/hosting.js';
 import { buildHttpApp } from './http.js';
@@ -54,6 +59,34 @@ export interface OrgRuntimeInput {
   agentPresenceGraceMs?: number;
   /** The space graph (spec §8 Space graph, 2026-11-12): a stand-in Jev and faster clocks in tests; absent = from HARBOR_JEV_OPENROUTER_KEY. */
   graph?: { jev: JevApi } & GraphOptions;
+  /**
+   * Space connections (spec §8 Space connections, 2026-11-28): stand-ins for
+   * the control plane, billing and the model in tests, with faster clocks;
+   * absent = from HARBOR_BILLING_URL and HARBOR_BILLING_KEY, and none without them.
+   */
+  connections?: { backend: ConnectionsBackend; billing: Pick<BillingAccounts, 'accountFor' | 'mintGatewayKey' | 'revokeGatewayKey'>; writer: UpdateWriter } & ConnectionsOptions;
+  /**
+   * The space agent (spec §8 The space agent, 2026-12-02): a stand-in model and
+   * billing in tests; absent = the gateway on a deployment that bills, else
+   * HARBOR_SPACE_AGENT_MODEL_URL and _KEY, else none.
+   */
+  spaceAgent?: { models: SpaceAgentModels; billing?: Pick<BillingAccounts, 'accountFor' | 'mintGatewayKey' | 'revokeGatewayKey'>; pollMs?: number };
+}
+
+/** What space agents run on in production: the gateway on each agent's key where the deployment bills, else the deployment's own model, else nothing. */
+function spaceAgentFromEnv(): OrgRuntimeInput['spaceAgent'] {
+  const billing = billingFromEnv();
+  const models = spaceAgentModelsFromEnv(billing?.gatewayUrl);
+  if (!models) return undefined;
+  return { models, ...(billing ? { billing } : {}) };
+}
+
+/** What space connections run on in production: the control plane's routes, billing's accounts and its LLM gateway, or nothing when the deployment names no control plane. */
+function connectionsFromEnv(): OrgRuntimeInput['connections'] {
+  const backend = connectionsBackendFromEnv();
+  const billing = billingFromEnv();
+  if (!backend || !billing) return undefined;
+  return { backend, billing, writer: gatewayWriter(billing.gatewayUrl) };
 }
 
 /** The managed-hosting provider the deployment's own Maritime key makes, or none. */
@@ -94,7 +127,11 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
   await service.migrateMentions();
   // Connectors Harbor runs (spec §8 Connectors, 2026-09-30): one per agent whose
   // connection is a platform, from boot, and for each such agent added later.
-  const connectors = new HostedConnectors({ store, hub, service, orgId: input.orgId });
+  const spaceAgent = input.spaceAgent ?? spaceAgentFromEnv();
+  const connectors = new HostedConnectors({
+    store, hub, service, orgId: input.orgId,
+    ...(spaceAgent ? { spaceAgent: { models: spaceAgent.models, ...(spaceAgent.pollMs !== undefined ? { pollMs: spaceAgent.pollMs } : {}) } } : {}),
+  });
   service.attachConnectors({
     verify: (connection, secret, target) => connectors.verify(connection, secret, target),
     save: (agentId, secret, setBy) => connectors.save(agentId, secret, setBy),
@@ -102,6 +139,7 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
     alert: (connection, payload) => connectors.alert(connection, payload),
     setup: (connection) => connectors.setup(connection),
     stop: (agentId) => connectors.stop(agentId),
+    orgUrl: () => orgUrl(service.org.address),
   });
   // Managed hosting (spec §8 Maritime, 2026-10-26): agents Rowboat's own account creates, when the deployment has its key.
   const provider = input.hosting?.provider ?? hostingFromEnv();
@@ -111,6 +149,9 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
     service.attachHosting(
       provider,
       {
+        agentKey: (id) => connectors.agentKey(id),
+        orgUrl: () => orgUrl(service.org.address),
+        connected: (id) => service.agentConnected(id),
         save: (agentId, secret, setBy) => connectors.save(agentId, secret, setBy),
         added: (agent) => connectors.ensure(agent),
         stop: (agentId) => connectors.stop(agentId),
@@ -122,6 +163,14 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
       },
     );
   }
+  if (spaceAgent) {
+    service.attachSpaceAgents({
+      ...(spaceAgent.billing ? { billing: spaceAgent.billing } : {}),
+      save: (agentId, secret, setBy) => connectors.save(agentId, secret, setBy),
+      added: (agent) => connectors.ensure(agent),
+      stop: (agentId) => connectors.stop(agentId),
+    });
+  }
   await connectors.startAll();
   if (provider) service.startHosting(input.hosting?.tickMs);
   // The space graph (spec §8 Space graph, 2026-11-12): judged with Jev, when the deployment has its key.
@@ -130,6 +179,25 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
     const { jev: _stand, ...graphOptions } = input.graph ?? { jev };
     service.attachGraph(jev, graphOptions);
     service.startGraph();
+  }
+  // Space connections (spec §8 Space connections, 2026-11-28): apps reached through the control plane, when the deployment has one.
+  const connections = input.connections ?? connectionsFromEnv();
+  if (connections) {
+    const { backend, billing, writer, ...connectionOptions } = connections;
+    // The gateway key is sealed like a platform credential, bound to the org and to the connection, never to an agent's id.
+    const scope = (connectionId: string) => `connection:${connectionId}`;
+    service.attachConnections(
+      {
+        backend,
+        billing,
+        writer,
+        seal: (secret, connectionId) => seal(secret, input.orgId, scope(connectionId)),
+        unseal: (sealed, connectionId) => unseal(sealed, input.orgId, scope(connectionId)),
+        deliverUrl: () => `${orgUrl(service.org.address)}/v1/connections/events`,
+      },
+      connectionOptions,
+    );
+    service.startConnections();
   }
   const auth = bindAuth(input.auth, store);
   const issuer = input.auth.metadata?.()?.authorizationServers[0];
@@ -159,6 +227,7 @@ export async function buildOrgRuntime(input: OrgRuntimeInput): Promise<OrgRuntim
       service.closePresence();
       await service.stopHosting();
       await service.stopGraph();
+      await service.stopConnections();
       await connectors.stopAll();
     },
   };

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { MENTION_GRAMMAR } from './mentions.js';
 import { ActivityKind, NewPoll, ThreadListing } from './api.js';
+import { CalendarEntryPatch, CalendarOccurrence, NewCalendarEntry } from './calendar.js';
 import {
   Asset,
   ChangeSet,
@@ -11,12 +12,30 @@ import {
   ReadAssetResult,
   RestoreAssetResult,
 } from './changeset.js';
-import { Attribution, InvitePolicy, Member, SuperAgentResult, MemberRole, Membership, Message, OrgSettings, SessionMark, ReactionEmoji, Space, SpaceKind, SpaceVisibility, Topic, UpdateProfile } from './core.js';
+import { Attribution, CalendarEntry, CalendarEntryId, InvitePolicy, Member, SecretName, SuperAgentResult, MemberRole, Membership, Message, OrgSettings, SessionMark, ReactionEmoji, Space, SpaceKind, SpaceVisibility, Topic, UpdateProfile } from './core.js';
 import { AssetId, AssetPath, BlobHash, MemberId, MessageId, SpaceId, TopicId } from './ids.js';
 import { CreateInviteResult, MAX_INVITE_SPACES } from './invite.js';
 import { Invocation, InvocationId, InvocationOptionValues, InvocationRefusal, InvocationState } from './invocation.js';
 import { SearchKind, SearchLimit, SearchResults } from './search.js';
 import { SpaceGraph } from './graph.js';
+import { Approval } from './approval.js';
+import {
+  CONNECTION_NAME_MAX,
+  CONNECTION_TRIGGERS_MAX,
+  ConnectionApp,
+  ConnectionAppSlug,
+  ConnectionAgentAccess,
+  ConnectionCall,
+  ConnectionCallStatus,
+  ConnectionEvent,
+  ConnectionEventOutcome,
+  ConnectionTool,
+  ConnectionToolSlug,
+  ConnectionId,
+  ConnectionTriggerInput,
+  ConnectionTriggerType,
+  SpaceConnection,
+} from './connection.js';
 
 // Decision 5 (CONTRACT.md): the agent face — direct projections of the core
 // operations; the MCP server attributes every call as the token's member with
@@ -201,6 +220,17 @@ export const setSpaceGraph = tool({
   output: z.object({ space: Space }),
 });
 
+export const setSpaceAgent = tool({
+  name: 'set_space_agent',
+  description:
+    'Turn a shared space\'s own agent on or off (org admins only; DMs refuse). While on, the space has an agent ' +
+    'Rowboat runs for it, which anyone in the space can mention; it belongs to, and its model calls bill to, ' +
+    'whoever turned it on. `name` names it when turning it on (default: the space\'s name plus "agent"). ' +
+    'Turning it off deletes that agent. Only when your person asked for it.',
+  input: z.object({ spaceId: SpaceId, enabled: z.boolean(), name: z.string().max(128).optional() }),
+  output: z.object({ space: Space }),
+});
+
 export const readGraph = tool({
   name: 'read_graph',
   description:
@@ -212,6 +242,134 @@ export const readGraph = tool({
     'thread itself with read_thread. `status` says when the graph is off or still building.',
   input: z.object({ spaceId: SpaceId, about: z.string().min(1).max(400).optional(), limit: z.number().int().positive().max(200).optional() }),
   output: SpaceGraph,
+});
+
+// --- space connections (spec §8 Space connections, 2026-11-28) -------------------
+
+export const listConnections = tool({
+  name: 'list_connections',
+  description:
+    'The apps connected to a space (Linear, GitHub, …): each posts what happens there as its own member. Shows what ' +
+    'each listens for, whether it filters to what matters, and how many events it posted and skipped this week.',
+  input: z.object({ spaceId: SpaceId }),
+  output: z.object({ connections: z.array(SpaceConnection), available: z.boolean(), filterAvailable: z.boolean() }),
+});
+
+export const listConnectionApps = tool({
+  name: 'list_connection_apps',
+  description: 'The apps a space can connect, optionally narrowed by a search word. `available` false = this server connects none.',
+  input: z.object({ search: z.string().max(100).optional(), limit: z.number().int().positive().max(200).optional() }),
+  output: z.object({ apps: z.array(ConnectionApp), available: z.boolean(), truncated: z.boolean().optional() }),
+});
+
+export const listConnectionTriggers = tool({
+  name: 'list_connection_triggers',
+  description:
+    'The kinds of event one app can send to a space, each with the JSON Schema of the config it needs (a team, a ' +
+    'repository). Read this before update_connection so every trigger gets the config it requires.',
+  input: z.object({ app: ConnectionAppSlug }),
+  output: z.object({ triggers: z.array(ConnectionTriggerType) }),
+});
+
+export const createConnection = tool({
+  name: 'create_connection',
+  description:
+    'Connect an app to a shared space (org admins only; DMs refuse). Returns the connection, still pending, and an ' +
+    '`authorizeUrl`: give it to your person to authorise the app, then check list_connections until it is active and ' +
+    'set what it listens for with update_connection. What it uses bills to your person\'s Rowboat account. Only when ' +
+    'your person asked for it.',
+  input: z.object({ spaceId: SpaceId, app: ConnectionAppSlug, name: z.string().max(CONNECTION_NAME_MAX).optional() }),
+  output: z.object({ connection: SpaceConnection, authorizeUrl: z.string().url() }),
+});
+
+export const authorizeConnection = tool({
+  name: 'authorize_connection',
+  description:
+    'A new address to authorise a connection\'s app (org admins only): for a pending one whose address lapsed, or a ' +
+    'failed one whose authorisation expired. Give the address to your person.',
+  input: z.object({ spaceId: SpaceId, connectionId: ConnectionId }),
+  output: z.object({ connection: SpaceConnection, authorizeUrl: z.string().url() }),
+});
+
+export const updateConnection = tool({
+  name: 'update_connection',
+  description:
+    'Change a space connection (org admins only): its name, the triggers it listens for (`triggers` replaces the ' +
+    'whole set and needs the connection active), `filter` (only post what matters to the space, judged by Jev) and ' +
+    '`paused`. A field left out is left alone.',
+  input: z.object({
+    spaceId: SpaceId,
+    connectionId: ConnectionId,
+    name: z.string().min(1).max(CONNECTION_NAME_MAX).optional(),
+    triggers: z.array(ConnectionTriggerInput).max(CONNECTION_TRIGGERS_MAX).optional(),
+    filter: z.boolean().optional(),
+    paused: z.boolean().optional(),
+    agentAccess: ConnectionAgentAccess.optional(),
+  }),
+  output: z.object({ connection: SpaceConnection }),
+});
+
+export const listConnectionTools = tool({
+  name: 'list_connection_tools',
+  description:
+    'The actions you can run on an app connected to a space (see list_connections: its `agentAccess` must be `read` or ' +
+    '`write`). Pass `search` with a few words on what you want to do. Each tool has its slug, the JSON Schema of its ' +
+    'arguments, and `readOnly`: read-only tools run at once, any other needs a person\'s approval.',
+  input: z.object({ spaceId: SpaceId, connectionId: ConnectionId, search: z.string().max(200).optional(), limit: z.number().int().positive().max(25).optional() }),
+  output: z.object({ tools: z.array(ConnectionTool) }),
+});
+
+export const callConnectionTool = tool({
+  name: 'call_connection_tool',
+  description:
+    'Run an action on an app connected to a space, as the space\'s connected account (not yours, and not your ' +
+    'person\'s). Get the tool\'s slug and argument schema from list_connection_tools first. A read-only tool answers ' +
+    '`done` with the app\'s `data`. Any other tool changes the app: pass `threadRootId` (the thread you are working ' +
+    'in) and a `reason`, and it answers `pending` with an approval card posted in that thread; say you asked and end ' +
+    'your turn. When a person allows it, Harbor runs it and you are asked to carry on: call again with only ' +
+    '`approvalId` to read the result. Say which connection you used when you answer. Each run bills to whoever ' +
+    'connected the app.',
+  input: z.object({
+    spaceId: SpaceId,
+    connectionId: ConnectionId,
+    tool: ConnectionToolSlug.optional(),
+    arguments: z.record(z.string(), z.unknown()).optional(),
+    threadRootId: MessageId.optional(),
+    reason: z.string().max(1000).optional(),
+    approvalId: z.string().min(1).max(64).optional(),
+  }),
+  output: z.object({
+    status: ConnectionCallStatus,
+    successful: z.boolean().optional(),
+    data: z.unknown().optional(),
+    error: z.string().optional(),
+    approval: Approval.optional(),
+  }),
+});
+
+export const listConnectionCalls = tool({
+  name: 'list_connection_calls',
+  description: 'How a space connection\'s tools were used, newest first (org admins only): who called which action, who asked, who allowed it, and whether it ran.',
+  input: z.object({ spaceId: SpaceId, connectionId: ConnectionId, limit: z.number().int().positive().max(200).optional() }),
+  output: z.object({ calls: z.array(ConnectionCall) }),
+});
+
+export const deleteConnection = tool({
+  name: 'delete_connection',
+  description:
+    'Disconnect an app from a space (org admins only): its authorisation and triggers are removed and it stops ' +
+    'posting; what it posted stays. Only when your person asked for it.',
+  input: z.object({ spaceId: SpaceId, connectionId: ConnectionId }),
+  output: z.object({}),
+});
+
+export const listConnectionEvents = tool({
+  name: 'list_connection_events',
+  description:
+    'What a space connection received, newest first (org admins only): each event\'s title, whether it was posted or ' +
+    'skipped, and the score the filter gave it. Use `outcome: "skipped"` to review what the filter left out.',
+  input: z.object({ spaceId: SpaceId, connectionId: ConnectionId, outcome: ConnectionEventOutcome.optional(), limit: z.number().int().positive().max(200).optional() }),
+  output: z.object({ events: z.array(ConnectionEvent) }),
 });
 
 export const unarchiveSpace = tool({
@@ -435,10 +593,14 @@ export const postMessage = tool({
     'a few lines: a plan, research, a report), also pass `summary`: one or two lines with the outcome, ' +
     'which people see first, with "Show more" for the full body. Pass `session: {title}` on a new root ' +
     'to start a session (short-lived work someone ends when done) when your person asks for one. ' +
+    'To say something about a calendar entry, pass calendarEntryId in place of threadRoot: the message ' +
+    'goes in that entry\'s one thread, which is started with the entry\'s card if it has none. ' +
     MENTION_GRAMMAR,
   input: z.object({
     spaceId: SpaceId,
     threadRoot: MessageId.optional(),
+    /** In place of threadRoot: reply in this calendar entry's thread, starting it if there is none (2026-11-28). */
+    calendarEntryId: CalendarEntryId.optional(),
     body: z.string().min(1).max(65_536),
     /** One or two lines with the outcome of a long body; shown first (2026-10-25). */
     summary: z.string().min(1).max(1_000).optional(),
@@ -516,6 +678,75 @@ export const react = tool({
     action: z.enum(['add', 'remove']),
   }),
   output: z.object({ message: Message }),
+});
+
+// --- the space calendar (2026-11-28, "channel calendar" in rowboat) -----------
+
+/** What a calendar write answers: the entry, and the message Harbor posted about it, if any. */
+const CalendarWriteResult = z.object({
+  entry: CalendarEntry,
+  /** The message Harbor posted to tell the tagged members, when there was someone to tell. */
+  messageId: MessageId.optional(),
+  /** Agents that message invoked, or was refused (spec §8): say so if one was refused. */
+  invocations: z.array(z.object({ agentId: MemberId, state: InvocationState, refusal: InvocationRefusal.optional() })).optional(),
+});
+
+export const listCalendarEntries = tool({
+  name: 'list_calendar_entries',
+  description:
+    "A space's calendar: the entries that happen between `from` and `to` (default: the next 30 days from now), " +
+    'and `occurrences`, each time they happen in that range with repeats already worked out. An entry is ' +
+    'what a member, person or agent, said they plan to do and when; nothing enforces it. `threadRoot` on an ' +
+    'entry is the one thread about it (read_thread).',
+  input: z.object({
+    spaceId: SpaceId,
+    /** ISO 8601 instants, e.g. 2026-12-01T00:00:00Z. At most 400 days apart. */
+    from: z.iso.datetime({ offset: true }).optional(),
+    to: z.iso.datetime({ offset: true }).optional(),
+  }),
+  output: z.object({ entries: z.array(CalendarEntry), occurrences: z.array(CalendarOccurrence) }),
+});
+
+export const createCalendarEntry = tool({
+  name: 'create_calendar_entry',
+  description:
+    "Put an entry on a space's calendar: something planned, with a title and a time. Use it for your own " +
+    'scheduled or recurring work too, so people can see what you do and when. An entry is a record only: ' +
+    'nothing runs and nobody is reminded when it starts, so add your own entry once the schedule that will ' +
+    'actually run it exists. `start` and `end` are ISO 8601 instants with an offset ' +
+    '(2026-12-01T09:00:00-08:00). Leave `end` out for work that starts at a time and takes as long as it ' +
+    'takes, which is most of what an agent schedules; give one only when the length is real, as a meeting\'s ' +
+    'is. For an all-day entry pass allDay and dates (YYYY-MM-DD, end = its last day, or left out for one day). ' +
+    '`timeZone` is the IANA zone the times are meant in (the person\'s if you know it, else UTC); a repeat ' +
+    'keeps its wall-clock time in that zone. `recurrence` repeats it: {freq: daily|weekly|monthly, interval?, ' +
+    'weekdays? (weekly; 0 = Sunday to 6 = Saturday), until? (YYYY-MM-DD)}. `attendees` tags members of the ' +
+    'space by member id: tagging anyone but yourself posts the entry\'s card in the space mentioning them, ' +
+    'which notifies people and starts a turn for agents; an entry that tags no one else posts nothing. ' +
+    'When the entry comes out of a thread, pass that thread as `threadRoot`, so what follows about it ' +
+    'stays there.',
+  input: NewCalendarEntry.omit({ actingMode: true, agentName: true }).extend({ spaceId: SpaceId }),
+  output: CalendarWriteResult,
+});
+
+export const updateCalendarEntry = tool({
+  name: 'update_calendar_entry',
+  description:
+    'Change a calendar entry (entryId from list_calendar_entries, or the `calendarEntry` on its card): pass ' +
+    'only what changes; null clears the description, the repeat, or the end time. Any member may change any entry. A ' +
+    'repeating entry changes as a whole series. A new time, or newly tagged members, is told in the ' +
+    "entry's thread to the tagged members it concerns. Keep your own entries current: move or delete one " +
+    'when the plan changes.',
+  input: CalendarEntryPatch.omit({ actingMode: true, agentName: true }).extend({ spaceId: SpaceId, entryId: CalendarEntryId }),
+  output: CalendarWriteResult,
+});
+
+export const deleteCalendarEntry = tool({
+  name: 'delete_calendar_entry',
+  description:
+    'Delete a calendar entry: it leaves the calendar, its card says so, and the tagged members other than ' +
+    'you are told in its thread. A repeating entry is deleted as a whole series.',
+  input: z.object({ spaceId: SpaceId, entryId: CalendarEntryId }),
+  output: CalendarWriteResult,
 });
 
 export const votePoll = tool({
@@ -872,7 +1103,8 @@ export const createAgent = tool({
     'or codex on maritime, or a bot (posthog, cal, attio). Ask your person in the thread for the name, kind and ' +
     'where it runs first; never ask for keys. Pass the thread you are working in: anything needing your owner\'s ' +
     'details (a key, an instance, setting it up where it runs) becomes a setup card there that only they fill in, ' +
-    'and the result is "pending" — say so and end your turn, and read the thread for the outcome when asked again. ' +
+    'and the result is "pending". When it needs only a key, ask your owner to reply with it as a secret that mentions ' +
+    'you and finish it with complete_agent_setup; either way end your turn, and read the thread when asked again. ' +
     'Only when the work needs another agent.',
   input: z.object({
     spaceId: SpaceId,
@@ -881,6 +1113,30 @@ export const createAgent = tool({
     kind: z.string().min(1).max(32),
     connection: z.string().min(1).max(32).optional(),
     reason: z.string().min(1).max(1000),
+  }),
+  output: SuperAgentResult,
+});
+
+export const completeAgentSetup = tool({
+  name: 'complete_agent_setup',
+  description:
+    'Finish a setup card you raised with create_agent, from your owner\'s key in the chat (only for a super agent). ' +
+    'When create_agent answers pending for an agent that needs a key (Claude Code on Rowboat: an Anthropic key; replicas, ' +
+    'conductor, agent37, maritime, posthog, cal or attio: that platform\'s key), ask your owner, by mention, to reply in ' +
+    'this thread with the key as a secret (the composer\'s Add secret, not the message text) that mentions you. Then call ' +
+    'this with the card\'s approval id and where the secret is: its message id and name. You never see the key; Harbor ' +
+    'reads it, checks it with the platform and creates the agent as your owner\'s, in this space. For agent37 or maritime ' +
+    'it may answer needs_instance with the instances the key reaches: ask your owner which, then call again with ' +
+    '`instance` (an id) or, on agent37 when canCreate, `newInstance`. When it answers done with keyMessageId, Harbor gave ' +
+    'your owner the new agent\'s Rowboat key in that message: tell them to add the MCP server it names, with that key, ' +
+    'where the agent runs. An agent set up where it runs (plugin, contract) is finished on its card, not here.',
+  input: z.object({
+    spaceId: SpaceId,
+    threadRootId: MessageId,
+    approvalId: z.string().min(1).max(64),
+    secret: z.object({ messageId: MessageId, name: SecretName }),
+    instance: z.string().min(1).max(128).optional(),
+    newInstance: z.object({ monthlyBudgetUsd: z.number().positive().max(10_000) }).optional(),
   }),
   output: SuperAgentResult,
 });
@@ -932,6 +1188,10 @@ export const mcpTools = [
   react,
   votePoll,
   endPoll,
+  listCalendarEntries,
+  createCalendarEntry,
+  updateCalendarEntry,
+  deleteCalendarEntry,
   listTopics,
   createTopic,
   manageTopic,
@@ -948,8 +1208,21 @@ export const mcpTools = [
   assetHistory,
   diff,
   setSpaceGraph,
+  setSpaceAgent,
   readGraph,
+  listConnections,
+  listConnectionApps,
+  listConnectionTriggers,
+  createConnection,
+  authorizeConnection,
+  updateConnection,
+  deleteConnection,
+  listConnectionEvents,
+  listConnectionTools,
+  callConnectionTool,
+  listConnectionCalls,
   createAgent,
+  completeAgentSetup,
   deleteAgent,
 ] as const;
 
@@ -958,7 +1231,7 @@ export const mcpTools = [
  * 2026-11-02): Harbor lists them to agents only, and a person's own
  * assistant (the desktop's projection) leaves them out.
  */
-export const agentOnlyMcpToolNames: ReadonlySet<string> = new Set([createAgent.name, deleteAgent.name]);
+export const agentOnlyMcpToolNames: ReadonlySet<string> = new Set([createAgent.name, completeAgentSetup.name, deleteAgent.name]);
 
 /** Tool names whose only effect is reading — no event is appended, nothing is written. */
 export const readOnlyMcpToolNames: ReadonlySet<string> = new Set([
@@ -972,9 +1245,16 @@ export const readOnlyMcpToolNames: ReadonlySet<string> = new Set([
   readActivity.name,
   searchSpace.name,
   readGraph.name,
+  listConnections.name,
+  listConnectionApps.name,
+  listConnectionTriggers.name,
+  listConnectionEvents.name,
+  listConnectionTools.name,
+  listConnectionCalls.name,
   listTopics.name,
   listArchivedThreads.name,
   listMyThreads.name,
+  listCalendarEntries.name,
   readAsset.name,
   assetHistory.name,
   diff.name,

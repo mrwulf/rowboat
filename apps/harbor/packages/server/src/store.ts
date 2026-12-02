@@ -1,5 +1,6 @@
 import type { ActivityKind } from '@rowboat/spaces-protocol';
 import type {
+  CalendarEntry,
   AgentCredential,
   AgentHook,
   AgentHosting,
@@ -27,6 +28,7 @@ import type {
 } from '@rowboat/spaces-protocol';
 import type { SearchQuery } from './search.js';
 import type { GraphTopicCategory } from '@rowboat/spaces-protocol';
+import type { ConnectionAgentAccess, ConnectionCallStatus, ConnectionEventOutcome, ConnectionStatus, ConnectionTrigger } from '@rowboat/spaces-protocol';
 import type { ThreadJudgment } from './graph/questions.js';
 
 // Data-access boundary. The stub implements it in memory (memory-store.ts); the
@@ -50,6 +52,72 @@ import type { ThreadJudgment } from './graph/questions.js';
  * `limit` rows. Both exclusive. The service composes an "around" window
  * from one of each.
  */
+/** A trigger a connection listens for, with the id of its instance on the control plane. */
+export interface StoredConnectionTrigger extends ConnectionTrigger {
+  triggerId: string;
+}
+
+/**
+ * A space connection as stored (spec §8 Space connections, 2026-11-28): what
+ * the wire shows, plus the app's account on the control plane, who its use
+ * bills to, and its gateway key, sealed.
+ */
+export interface StoredConnection {
+  id: string;
+  spaceId: string;
+  memberId: string;
+  app: { slug: string; name: string; logo?: string };
+  name: string;
+  status: ConnectionStatus;
+  problem?: string;
+  accountId?: string;
+  triggers: StoredConnectionTrigger[];
+  filter: boolean;
+  paused: boolean;
+  agentAccess: ConnectionAgentAccess;
+  customer: string;
+  sealedKey?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+/** One event a connection received. `payload` is kept only while the event is `pending`. */
+export interface StoredConnectionEvent {
+  connectionId: string;
+  spaceId: string;
+  eventId: string;
+  triggerSlug: string;
+  receivedAt: string;
+  outcome: ConnectionEventOutcome;
+  score?: number;
+  title?: string;
+  url?: string;
+  /** What ties it to other events about the same thing (connections/payload.ts subjectOf). */
+  subject?: string;
+  messageId?: string;
+  rootMessageId?: string;
+  payload?: unknown;
+  attempts: number;
+}
+
+/** One use of a connection's tools. `result` is kept only for a write that ran, for the agent that asked to read. */
+export interface StoredConnectionCall {
+  id: string;
+  connectionId: string;
+  spaceId: string;
+  tool: string;
+  toolName?: string;
+  readOnly: boolean;
+  calledBy: string;
+  askedBy?: string;
+  decidedBy?: string;
+  approvalId?: string;
+  status: ConnectionCallStatus;
+  successful?: boolean;
+  result?: unknown;
+  at: string;
+}
+
 /** One judged thread of a space graph: Jev's judgment and the thread's edges, as of `fingerprint`. */
 
 export interface StoredGraphThread {
@@ -610,6 +678,15 @@ export interface Store {
   /** A connector's own record for one thread (its shape is the connector's). */
   getConnectionThread(agentId: string, spaceId: string, threadRootId: string): Promise<unknown | undefined>;
   putConnectionThread(agentId: string, spaceId: string, threadRootId: string, data: unknown, at: string): Promise<void>;
+  /**
+   * The space agent's turns (spec §8 The space agent, 2026-12-02): the agent
+   * loop's append-only event list per turn. `create` is false when the turn
+   * exists; `append` is false when it doesn't. Events come back in order.
+   */
+  createAgentTurn(spaceId: string, turnId: string, event: unknown): Promise<boolean>;
+  readAgentTurn(turnId: string): Promise<unknown[]>;
+  appendAgentTurn(turnId: string, events: unknown[]): Promise<boolean>;
+  deleteAgentTurn(turnId: string): Promise<void>;
   /** The agent key a connector hands its agent's workspaces: which key, and its sealed secret. */
   getConnectorKey(agentId: string): Promise<{ keyId: string; sealed: string; sealedScope: string } | undefined>;
   putConnectorKey(agentId: string, keyId: string, sealed: string, at: string): Promise<void>;
@@ -653,6 +730,19 @@ export interface Store {
   listUnappliedDecisions(agentId: string): Promise<Approval[]>;
   /** The approvals riding on these messages (their cards). */
   listApprovalsForMessages(spaceId: string, messageIds: string[]): Promise<Approval[]>;
+
+  // --- the space calendar (2026-11-28, "channel calendar" in rowboat) ---
+  /** Write an entry as it now stands, new or changed. */
+  putCalendarEntry(entry: CalendarEntry): Promise<void>;
+  getCalendarEntry(spaceId: string, id: string): Promise<CalendarEntry | undefined>;
+  /**
+   * The live entries that could happen between two dates (YYYY-MM-DD): those
+   * starting before `before` that end on or after `onOrAfter`, or repeat
+   * until then. A coarse cut; the caller computes the occurrences.
+   */
+  listCalendarEntries(spaceId: string, onOrAfter: string, before: string): Promise<CalendarEntry[]>;
+  /** These entries as they stand, deleted ones included: what their cards show. */
+  listCalendarEntriesByIds(spaceId: string, ids: string[]): Promise<CalendarEntry[]>;
   getAgentCapabilities(agentId: string): Promise<ConnectorCapabilities | undefined>;
   /** The defaults an agent's owner set for its declared options (spec §8, 2026-10-01). */
   getAgentOptionDefaults(agentId: string): Promise<InvocationOptionValues | undefined>;
@@ -666,6 +756,29 @@ export interface Store {
   backfillDone(id: string): Promise<boolean>;
   markBackfillDone(id: string, at: string): Promise<void>;
 
+  // space connections (spec §8 Space connections, 2026-11-28): settings and received events, never part of the log
+  putConnection(connection: StoredConnection): Promise<void>;
+  /** This org's connection, or undefined: the id alone must never reach another org's. */
+  getConnection(id: string): Promise<StoredConnection | undefined>;
+  listConnections(spaceId: string): Promise<StoredConnection[]>;
+  /** Every connection in the org, for the worker. */
+  listAllConnections(): Promise<StoredConnection[]>;
+  deleteConnection(id: string): Promise<void>;
+  /** Take an event once: false when this connection already has its id. Keeps the newest `keep` per connection. */
+  insertConnectionEvent(event: StoredConnectionEvent, keep: number): Promise<boolean>;
+  /** Events not yet decided, oldest first, across the org. */
+  listPendingConnectionEvents(limit: number): Promise<StoredConnectionEvent[]>;
+  /** Record an event's outcome, or one more failed try; anything but `pending` drops its payload. */
+  settleConnectionEvent(event: Pick<StoredConnectionEvent, 'connectionId' | 'eventId' | 'outcome' | 'attempts'> & Partial<Pick<StoredConnectionEvent, 'score' | 'messageId' | 'rootMessageId'>>): Promise<void>;
+  listConnectionEvents(connectionId: string, opts: { outcome?: ConnectionEventOutcome; limit: number }): Promise<StoredConnectionEvent[]>;
+  /** Per connection: events posted and skipped since `since`, and when the last one arrived. */
+  connectionCounts(connectionIds: string[], since: string): Promise<Map<string, { posted: number; skipped: number; lastEventAt?: string }>>;
+  /** The thread a connection last posted in about a subject. */
+  findConnectionThread(connectionId: string, subject: string): Promise<string | undefined>;
+  /** Record a use of a connection's tools, or what became of one (the same id); keeps the newest `keep` per connection. */
+  putConnectionCall(call: StoredConnectionCall, keep: number): Promise<void>;
+  getConnectionCallByApproval(approvalId: string): Promise<StoredConnectionCall | undefined>;
+  listConnectionCalls(connectionId: string, limit: number): Promise<StoredConnectionCall[]>;
   // the space graph (spec §8 Space graph, 2026-11-12): derived rows, rewritten whole, never part of the log
   listGraphThreads(spaceId: string): Promise<StoredGraphThread[]>;
   putGraphThread(thread: StoredGraphThread): Promise<void>;

@@ -11,13 +11,12 @@ import {
   type ResolveInviteResult,
   type Routes,
   type Space,
-  type UpdateProfile,
-} from '@rowboat/spaces-protocol';
+  type UpdateProfile, defaultSpaceAgentName } from '@rowboat/spaces-protocol';
 import { randomBytes } from 'node:crypto';
 import type { z } from 'zod';
 import type { BlobStore } from '../blobs.js';
 import { HarborError } from '../errors.js';
-import { canArchiveSpace, canBind, canDeleteSpace, canChangeMembership, canEditProfile, canInvite, canJoinSpace, canListOnInvite, canReachMember, canReachPersonalAgent, canRemoveFromOrg, canRemoveFromSpace, canRenameSpace, canSetDefaultSpace, canSetOrgSettings, canSetRole, canSetSpaceVisibility, canSignIn, canWriteSpace, enforce } from '../policy.js';
+import { canArchiveSpace, canBind, canRemoveConnectionMember, canRemoveSpaceAgent, canDeleteSpace, canChangeMembership, canEditProfile, canInvite, canJoinSpace, canListOnInvite, canReachMember, canReachPersonalAgent, canRemoveFromOrg, canRemoveFromSpace, canRenameSpace, canSetDefaultSpace, canSetOrgSettings, canSetRole, canSetSpaceVisibility, canSignIn, canWriteSpace, enforce } from '../policy.js';
 import { DIRECT_SPACE_NAME, directKeyFor, type PushLevel, type StoredEvent, type StoredInvite } from '../store.js';
 import { Kernel, type ActorCtx, type BindIdentity } from './kernel.js';
 
@@ -194,14 +193,25 @@ export class Spaces {
     enforce(canRenameSpace(space));
     this.k.guardWrite();
     const by = this.k.attributionOf(ctx, input);
-    return this.k.lockedAs(ctx, spaceId, async () => {
+    let before: Space | undefined;
+    const renamed = await this.k.lockedAs(ctx, spaceId, async () => {
       const current = (await this.k.store.getSpace(spaceId)) ?? space;
       if (current.name === input.name) return current; // idempotent, no event
+      before = current;
       const updated: Space = { ...current, name: input.name };
       await this.k.store.putSpace(updated);
       await this.k.appendNext(spaceId, this.k.now(), { type: 'space_renamed', space: updated, by });
       return updated;
     });
+    // The space's own agent keeps the space's name (2026-12-02), unless someone named it otherwise:
+    // only a name that is still the old default follows.
+    if (before?.agentId) {
+      const agent = await this.k.store.getMember(before.agentId);
+      if (agent && !agent.deactivatedAt && agent.displayName === defaultSpaceAgentName(before.name)) {
+        await this.renameConnectionMember(agent.id, defaultSpaceAgentName(renamed.name));
+      }
+    }
+    return renamed;
   }
 
   /**
@@ -479,6 +489,9 @@ export class Spaces {
   async removeMember(ctx: ActorCtx, spaceId: string, memberId: string, input: RemoveMemberInput): Promise<{ removed: boolean }> {
     const space = await this.k.requireMember(ctx, spaceId);
     enforce(canRemoveFromSpace(await this.me(ctx), space, memberId));
+    const target = await this.k.store.getMember(memberId);
+    enforce(canRemoveConnectionMember(target));
+    enforce(canRemoveSpaceAgent(target));
     const by = this.k.attributionOf(ctx, input);
     const at = this.k.now();
     const removed = await this.k.lockedAs(ctx, spaceId, () => this.removeMembershipLocked(spaceId, memberId, by, at), { archived: 'allow' });
@@ -781,6 +794,31 @@ export class Spaces {
       });
       this.k.hub.publishToMember(agentId, { kind: 'space_removed', spaceId: space.id, by: by.memberId, at });
     }
+  }
+
+  /**
+   * A space connection's member joins the one space it posts in (spec §8
+   * Space connections, 2026-11-28). Not `addMembers`: nobody adds a
+   * connection's member to a space (policy.ts canReachMember), Harbor does
+   * when an admin connects the app, and `by` is that admin.
+   */
+  async addConnectionMember(spaceId: string, memberId: string, by: Attribution): Promise<void> {
+    const at = this.k.now();
+    await this.k.locked(spaceId, async () => {
+      if (await this.k.store.getMembership(spaceId, memberId)) return;
+      const membership: Membership = { spaceId, memberId, joinedAt: at };
+      await this.k.store.putMembership(membership);
+      await this.k.appendNext(spaceId, at, { type: 'membership', membership, action: 'joined', by });
+    });
+  }
+
+  /** A connection's member carries the connection's name, and a space agent its space's: renamed with it, and told to the org like any profile change. */
+  async renameConnectionMember(memberId: string, displayName: string): Promise<void> {
+    const member = await this.k.store.getMember(memberId);
+    if (!member || member.displayName === displayName) return;
+    const updated: Member = { ...member, displayName };
+    await this.k.store.putMember(updated);
+    await this.k.publishProfile(updated);
   }
 
   async publishPresence(

@@ -1,20 +1,24 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { ArrowLeft, PanelLeft, Bot } from 'lucide-react'
 import { spaces } from '@x/shared'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { type OrgWithSpaces, refreshSpacesOrgs } from '@/hooks/use-spaces'
+import { defaultSpaceAgentName, isConnectionMember } from '@x/shared/dist/spaces.js'
 import { refreshMembers, useOrgRoster } from '@/hooks/use-space-members'
+import { useSpaceConnections } from '@/hooks/use-space-connections'
+import { memberLabel } from '@/lib/spaces-direct'
 import { copySpacesLink } from '@/lib/spaces-copy-link'
 import { toast } from '@/lib/toast'
 import { cn } from '@/lib/utils'
 import { AgentsDialog, type AgentsDialogStart } from './agents-dialog'
 import { AddMembersDialog } from './add-members-dialog'
+import { SpaceConnectionsPanel } from './space-connections'
 import { ArchiveSpaceDialog, DeleteSpaceDialog, SpaceVisibilityDialog } from './space-admin-dialogs'
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog'
 
-type Tab = 'general' | 'people' | 'agents' | 'actions'
+type Tab = 'general' | 'people' | 'agents' | 'connections' | 'actions'
 type Confirmation = { title: string; description: string; run: () => Promise<unknown> }
 
 // 2026-11-12: Use Harbor's existing operations and live roster for space settings.
@@ -23,6 +27,8 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
 }) {
     const [tab, setTab] = useState<Tab>('general')
     const [name, setName] = useState(space.name)
+    // The space agent's name before it is turned on; empty = the default the server gives it (2026-12-02).
+    const [agentName, setAgentName] = useState('')
     const [query, setQuery] = useState('')
     const [busy, setBusy] = useState(false)
     const [adding, setAdding] = useState(false)
@@ -33,9 +39,13 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
     const self = members.find(m => m.id === org.memberId)
     const admin = self?.role === 'admin'
     const people = members.filter(m => m.kind !== 'agent')
-    const agents = members.filter(m => m.kind === 'agent')
+    // A space connection's member is not an agent to manage (harbor spec §8 Space connections, 2026-11-28): it is listed, and changed, under Connections.
+    const agents = members.filter(m => m.kind === 'agent' && !isConnectionMember(m))
+    const connections = useSpaceConnections(org.id, space.id)?.connections
     const [editingVisibility, setEditingVisibility] = useState(false)
     const orgRoster = useOrgRoster(org.id, [space.id])
+    // Who connected each app: whoever it was may have left the space since, so the org's roster stands behind this space's.
+    const names = useMemo(() => new Map([...orgRoster, ...members].map(m => [m.id, memberLabel(m)])), [orgRoster, members])
     const adminCount = orgRoster.filter(m => m.role === 'admin' && !m.removedAt && !m.deactivatedAt).length
     const writable = !!self && !space.archived
     const perform = async (run: () => Promise<unknown>, message: string) => {
@@ -45,7 +55,7 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
         catch (error) { toast(error instanceof Error ? error.message : 'Could not save changes', 'error') }
         finally { setBusy(false) }
     }
-    const tabs: {id: Tab; label: string; count?: number}[] = [{id:'general',label:'General'}, {id:'people',label:'People',count:people.length}, {id:'agents',label:'Agents',count:agents.length}, {id:'actions',label:'Space actions'}]
+    const tabs: {id: Tab; label: string; count?: number}[] = [{id:'general',label:'General'}, {id:'people',label:'People',count:people.length}, {id:'agents',label:'Agents',count:agents.length}, {id:'connections',label:'Connections',...(connections ? {count:connections.length} : {})}, {id:'actions',label:'Space actions'}]
     const roster = (tab === 'agents' ? agents : people).filter(m => m.displayName.toLowerCase().includes(query.trim().toLowerCase())).sort((a,b) => a.displayName.localeCompare(b.displayName))
     if (!admin) return <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8">
         <h1 className="text-xl font-semibold">Space settings</h1>
@@ -56,7 +66,7 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
         <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border px-5"><Button size="icon" variant="ghost" aria-label="Toggle sidebar" onClick={onShowSidebar}><PanelLeft className="size-4" /></Button><span className="truncate text-sm font-medium"># {space.name}</span>{space.archived && <span className="text-xs text-muted-foreground">Archived</span>}</header>
         <div className="flex-1 overflow-y-auto"><div className="mx-auto max-w-4xl px-5 py-8 sm:px-10">
             <Button variant="ghost" size="sm" className="mb-6 -ml-3 text-muted-foreground" onClick={onBack}><ArrowLeft className="size-4" />Back to space</Button>
-            <h1 className="text-2xl font-semibold tracking-tight">Space settings</h1><p className="mt-2 text-sm text-muted-foreground">Manage {space.name} and the people and agents who work here.</p>
+            <h1 className="text-2xl font-semibold tracking-tight">Space settings</h1><p className="mt-2 text-sm text-muted-foreground">Manage {space.name}, the people and agents who work here, and the apps that post here.</p>
             <nav aria-label="Space settings sections" className="mt-7 flex gap-6 overflow-x-auto border-b border-border">{tabs.map(t => <button key={t.id} type="button" aria-current={tab === t.id ? 'page' : undefined} className={cn('flex shrink-0 items-center gap-2 border-b-2 py-3 text-sm',tab === t.id ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground')} onClick={() => {setTab(t.id);setQuery('')}}>{t.label}{t.count !== undefined && <span className="rounded bg-muted px-1.5 text-xs">{t.count}</span>}</button>)}</nav>
             {tab === 'general' && <div className="space-y-8 py-7"><form onSubmit={e => {e.preventDefault();if(!space.isDefault && name.trim() && writable) void perform(() => window.ipc.invoke('spaces:renameSpace',{orgId:org.id,spaceId:space.id,name:name.trim()}),'Space renamed')}}>
                 <h2 className="text-base font-medium">Space details</h2><p className="mt-1 text-sm text-muted-foreground">Give this space a name people recognize.</p><label htmlFor="settings-space-name" className="mt-6 mb-2 block text-sm">Space name</label><Input id="settings-space-name" className="max-w-lg" value={name} onChange={e => setName(e.target.value)} required maxLength={100} disabled={space.isDefault || !writable || busy} /><div className="mt-5 flex gap-2"><Button type="submit" disabled={space.isDefault || !writable || busy || !name.trim() || name.trim() === space.name}>Save changes</Button><Button type="button" variant="outline" disabled={busy || name === space.name} onClick={() => setName(space.name)}>Discard</Button></div>
@@ -67,6 +77,10 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
                 {!space.isDefault && <Button variant="outline" disabled={!writable || busy} onClick={() => setEditingVisibility(true)}>Make {space.visibility === 'open' ? 'private' : 'open'}</Button>}
                 <SpaceVisibilityDialog orgId={org.id} orgName={org.name} space={space} open={editingVisibility} onOpenChange={setEditingVisibility} />
             </section><section className="border-t border-border pt-7"><h2 className="text-base font-medium">Space link</h2><p className="mt-1 mb-4 text-sm text-muted-foreground">A direct link for people who already have access.</p><Button variant="outline" onClick={() => void copySpacesLink(spaces.spaceUrl(org.address,space.id))}>Copy space link</Button></section>
+            {/* The space's own agent (2026-12-02, harbor spec §8 The space agent): an org admin's switch; it bills to whoever turns it on, so it says so. */}
+            <section className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-7"><div className="max-w-xl"><h2 className="text-base font-medium" id="space-agent-setting">Space agent</h2><p className="mt-1 text-sm text-muted-foreground">An agent for this space that anyone here can mention. It reads the space’s threads, files and connected apps, keeps notes and task lists in its files, works with the other agents here and can set up new ones. Rowboat runs it, on your account: you own it and its use bills to you. Turning it off deletes it.</p>{space.agentId ? <p className="mt-2 text-sm">{members.find(m => m.id === space.agentId)?.displayName ?? 'The space agent'} is on. Rename it from Agent settings.</p>
+                    : <><label htmlFor="space-agent-name" className="mt-4 mb-2 block text-sm">Name</label><Input id="space-agent-name" className="max-w-sm" value={agentName} onChange={e => setAgentName(e.target.value)} placeholder={defaultSpaceAgentName(space.name)} maxLength={128} disabled={busy || !writable} /><p className="mt-1 text-xs text-muted-foreground">Left blank, it is named after the space and follows its renames.</p></>}</div>
+                <Switch aria-labelledby="space-agent-setting" checked={space.agentId !== undefined} disabled={busy || (!space.agentId && !writable)} onCheckedChange={(enabled) => void perform(() => window.ipc.invoke('spaces:setSpaceAgent',{orgId:org.id,spaceId:space.id,enabled,...(enabled && agentName.trim() ? { name: agentName.trim() } : {})}), enabled ? 'Space agent turned on' : 'Space agent turned off')} /></section>
             {/* The space graph (2026-11-12, harbor spec §8 Space graph): the space's call, so an admin's switch, and it says what turning it on sends. */}
             <section className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-7"><div className="max-w-xl"><h2 className="text-base font-medium" id="space-graph-setting">Knowledge graph</h2><p className="mt-1 text-sm text-muted-foreground">A map of what this space’s threads are about, for people to look through and for agents to ask. While it is on, this space’s messages are sent to Jev, a decision model from TypeSafe, to be classified. Turning it off deletes the map.</p></div>
                 <Switch aria-labelledby="space-graph-setting" checked={space.graph === true} disabled={busy} onCheckedChange={(enabled) => void perform(() => window.ipc.invoke('spaces:setSpaceGraph',{orgId:org.id,spaceId:space.id,enabled}), enabled ? 'Knowledge graph turned on' : 'Knowledge graph turned off')} /></section></div>}
@@ -78,6 +92,8 @@ export function SpaceSettings({ org, space, members, onBack, onShowSidebar }: {
                     {m.kind !== 'agent' && <Button variant="ghost" size="sm" className="text-destructive" disabled={busy || !writable || !admin || m.id === org.memberId} onClick={() => setConfirmation({title:`Remove ${m.displayName} from ${space.name}?`,description:'They leave this space. Their existing messages stay.',run:() => window.ipc.invoke('spaces:removeMember',{orgId:org.id,spaceId:space.id,memberId:m.id})})}>Remove</Button>}
                 </div>)}{roster.length === 0 && <p className="py-10 text-center text-sm text-muted-foreground">{query ? 'No matches.' : `No ${tab} in this space.`}</p>}</div>
             </section>}
+            {/* Connections (2026-11-28, harbor spec §8 Space connections): the apps that post into this space. Settings is not offered on a DM, which has none. */}
+            {tab === 'connections' && <SpaceConnectionsPanel key={space.id} org={org} space={space} names={names} writable={writable} />}
             {tab === 'actions' && <section className="divide-y divide-border py-3"><div className="flex flex-wrap items-center justify-between gap-4 py-6"><div><h2 className="text-base font-medium">{space.archived ? 'Restore this space' : 'Archive this space'}</h2><p className="mt-1 text-sm text-muted-foreground">{space.archived ? 'Allow members to work here again.' : 'Keep the history and close the space to new work.'}</p></div><Button variant="outline" disabled={!admin || busy || space.isDefault} onClick={() => space.archived ? void perform(() => window.ipc.invoke('spaces:unarchiveSpace',{orgId:org.id,spaceId:space.id}),'Space restored') : setArchiveOpen(true)}>{space.archived ? 'Restore space' : 'Archive space'}</Button></div><div className="flex flex-wrap items-center justify-between gap-4 py-6"><div><h2 className="text-base font-medium text-destructive">Delete this space</h2><p className="mt-1 text-sm text-muted-foreground">Permanently delete the space and its contents.</p></div><Button variant="destructive" disabled={!admin || busy || space.isDefault} onClick={() => setDeleteOpen(true)}>Delete space</Button></div>{!admin && <p className="py-4 text-xs text-muted-foreground">Only an org admin can manage these actions.</p>}</section>}
         </div></div>
         <AddMembersDialog kind={tab === 'agents' ? 'agents' : 'people'} org={org} space={space} members={members} open={adding} onOpenChange={setAdding} />

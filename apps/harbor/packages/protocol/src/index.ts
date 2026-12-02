@@ -6,6 +6,7 @@
 export * from './ids.js';
 export * from './blob.js';
 export * from './core.js';
+export * from './calendar.js';
 export * from './availability.js';
 export * from './changeset.js';
 export * from './events.js';
@@ -14,6 +15,7 @@ export * from './approval.js';
 export * from './invite.js';
 export * from './search.js';
 export * from './graph.js';
+export * from './connection.js';
 export * from './mentions.js';
 export * from './agent-prompt.js';
 export * from './api.js';

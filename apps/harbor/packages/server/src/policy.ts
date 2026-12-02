@@ -1,5 +1,5 @@
 import type { ErrorCode, Invocation, InvocationRefusal, InvitePolicy, Member, MemberRole, Membership, Message, MessageSecrets, Space } from '@rowboat/spaces-protocol';
-import { BUILT_IN_CONNECTION } from '@rowboat/spaces-protocol';
+import { BUILT_IN_CONNECTION, isConnectionMember, isSpaceAgent } from '@rowboat/spaces-protocol';
 import { HarborError } from './errors.js';
 
 // Who may do what. The service loads the facts (space, membership, message,
@@ -91,6 +91,80 @@ export function canSetSpaceGraph(actor: Member | undefined, space: Space): Decis
   return { code: 'forbidden', message: 'only an org admin can turn its graph on or off' };
 }
 
+/**
+ * The space's own agent is an org admin's switch on a shared space (spec §8
+ * The space agent, 2026-12-02): the agent belongs to whoever turns it on and
+ * its model calls bill to them, while everyone in the space may ask it. An
+ * archived space takes no new member, so it is not turned on there; turning
+ * it off is always allowed. A DM has no admin and no agent of its own.
+ */
+/**
+ * A new shared space gets its own agent, as its creator (2026-12-02, "agent
+ * onboarding" in rowboat, Arjun: "make all spaces default to having the agent
+ * turned on"): any person who creates one, admin or not, since they pay for
+ * it. Turning it on or off afterwards stays an admin's (canSetSpaceAgent).
+ */
+export function canGiveNewSpaceAgent(actor: Member | undefined, space: Space): Decision {
+  if (space.kind === 'direct') return { code: 'invalid_request', message: 'a direct message has no agent of its own' };
+  if (actor?.kind !== 'human') return { code: 'forbidden', message: 'only a person’s new space gets its agent' };
+  return null;
+}
+
+export function canSetSpaceAgent(actor: Member | undefined, space: Space, enabled: boolean): Decision {
+  if (space.kind === 'direct') return { code: 'invalid_request', message: 'a direct message has no agent of its own' };
+  if (actor?.kind !== 'human' || actor.role !== 'admin') return { code: 'forbidden', message: 'only an org admin can turn a space’s agent on or off' };
+  if (enabled && space.archived) return { code: 'invalid_request', message: 'this space is archived' };
+  return null;
+}
+
+/**
+ * A space's connections are an org admin's to change (spec §8 Space
+ * connections, 2026-11-28): connecting an app shows the whole space what the
+ * connecting person's account can see there, and may send its events to Jev,
+ * so it is the space's call, as its graph is. A DM has no admin, so it has
+ * no connections. Any member of the space reads the list.
+ */
+export function canManageConnections(actor: Member | undefined, space: Space): Decision {
+  if (space.kind === 'direct') return { code: 'invalid_request', message: 'a direct message has no connections' };
+  if (actor?.role === 'admin') return null;
+  return { code: 'forbidden', message: 'only an org admin can change a space’s connections' };
+}
+
+/**
+ * Using a space's connected app (spec §8 Space connections, tools,
+ * 2026-12-01): the admin's setting on the connection decides, for every
+ * member of the space alike, since the account is the space's. `read` admits
+ * read-only actions; anything else is a write, which needs `write`, and then
+ * a person's OK on a card (the caller's part of that is in the core).
+ */
+export function canUseConnectionTool(access: 'off' | 'read' | 'write', tool: { readOnly: boolean } | undefined, connectionName: string): Decision {
+  if (access === 'off') return { code: 'forbidden', message: `${connectionName} only posts updates: an admin has not let agents use it` };
+  if (tool && !tool.readOnly && access !== 'write') {
+    return { code: 'forbidden', message: `${connectionName} lets agents read only: an admin has not let them make changes through it` };
+  }
+  return null;
+}
+
+/**
+ * A connection's member leaves its space when the app is disconnected, never
+ * by removal: removed, the connection would keep receiving events it could
+ * no longer post (spec §8 Space connections, 2026-11-28).
+ */
+export function canRemoveConnectionMember(target: Member | undefined): Decision {
+  if (!isConnectionMember(target)) return null;
+  return { code: 'invalid_request', message: `${target!.displayName} is a connection: disconnect it in the space’s settings` };
+}
+
+/**
+ * A space's own agent leaves its space only through the space's switch (spec
+ * §8 The space agent, 2026-12-02): removed or deleted any other way, the
+ * space would still name an agent that is gone.
+ */
+export function canRemoveSpaceAgent(target: Member | undefined): Decision {
+  if (!isSpaceAgent(target)) return null;
+  return { code: 'invalid_request', message: `${target!.displayName} is this space’s own agent: turn it off in the space’s settings` };
+}
+
 /** Deleting a space is an admin act too, on the same terms as archiving it (spec §6, built 2026-10-14). */
 export function canDeleteSpace(actor: Member, space: Space): Decision {
   if (space.isDefault) return { code: 'invalid_request', message: 'general cannot be deleted' };
@@ -126,8 +200,9 @@ export function canSetSpaceVisibility(actor: Member, space: Space): Decision {
 export function canRemoveFromOrg(actor: Member, target: Member): Decision {
   if (actor.role !== 'admin') return { code: 'forbidden', message: 'only an admin can remove someone from the org' };
   if (target.id === actor.id) return { code: 'invalid_request', message: 'you can’t remove yourself from the org' };
+  if (isSpaceAgent(target)) return canRemoveSpaceAgent(target);
   if (target.agentConnection === BUILT_IN_CONNECTION) return { code: 'invalid_request', message: `${target.displayName} is built into the org and can’t be removed` };
-  return null;
+  return canRemoveConnectionMember(target);
 }
 
 /**
@@ -240,6 +315,10 @@ export function canSignIn(member: Member): Decision {
 export function canReachMember(member: Member): Decision {
   if (member.deactivatedAt !== undefined) return { code: 'invalid_request', message: `${member.displayName} has deleted their account` };
   if (member.removedAt !== undefined) return { code: 'invalid_request', message: `${member.displayName} is no longer in this org` };
+  // A space connection's member posts in the one space its app was connected to (spec §8 Space connections, 2026-11-28).
+  if (isConnectionMember(member)) return { code: 'invalid_request', message: `${member.displayName} is a connection: it only posts updates in its own space` };
+  // A space's own agent works in its space, on its context, billed for it (spec §8 The space agent, 2026-12-02): no DM, no other space.
+  if (isSpaceAgent(member)) return { code: 'invalid_request', message: `${member.displayName} is a space’s own agent: it works only in its space` };
   return null;
 }
 
@@ -335,6 +414,19 @@ export function canSuperAgentCreate(agent: Member): Decision {
   return { code: 'forbidden', message: 'only a super agent can create agents; an admin makes one on the agent’s page' };
 }
 
+/**
+ * A super agent finishing its own setup card from a key its owner handed it
+ * in the thread (2026-12-02): the card is the caller's, and the secret came
+ * from the owner, the one whose key it is and who would fill in the card.
+ */
+export function canCompleteSetupInChat(agent: Member, cardAgentId: string, secretAuthorId: string | undefined): Decision {
+  const refused = canSuperAgentCreate(agent);
+  if (refused) return refused;
+  if (cardAgentId !== agent.id) return { code: 'forbidden', message: 'a super agent completes only the setup cards it raised' };
+  if (secretAuthorId !== agent.ownerId) return { code: 'forbidden', message: 'the key must come from your owner, in a message that hands it to you' };
+  return null;
+}
+
 /** A super agent deleting: only an agent it created. */
 export function canSuperAgentDelete(agent: Member, requestedBy: string | undefined): Decision {
   if (!(agent.kind === 'agent' && agent.superAgent && agent.ownerId !== undefined)) {
@@ -425,6 +517,10 @@ export function invocationRefusal(
   depth: number,
   invoked: { agent: Member; authorId: string },
 ): InvocationRefusal | null {
+  // A space connection's member only posts what its app sends (spec §8 Space connections, 2026-11-28): nothing answers a mention of it.
+  if (isConnectionMember(invoked.agent)) {
+    return { reason: 'not_permitted', message: `${invoked.agent.displayName} is a connection: it posts updates and takes no requests.` };
+  }
   if (invoked.agent.personal === true && invoked.agent.ownerId !== invoked.authorId) {
     return { reason: 'not_permitted', message: `${invoked.agent.displayName} is a personal agent: only its owner can ask it for something.` };
   }
